@@ -1,0 +1,8 @@
+#!/bin/sh
+set -e
+echo ""
+echo "battery-popup installed. Enable it for your user (not as root):"
+echo "    systemctl --user daemon-reload"
+echo "    systemctl --user enable --now battery-popup.timer"
+echo ""
+exit 0

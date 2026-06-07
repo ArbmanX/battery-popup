@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# battery-popup — pop up a colored terminal "card" when the laptop battery
+# crosses configurable charge thresholds, in either direction (charge/discharge).
+#
+# Threshold cards show a gauge bar, severity colors, and a live countdown.
+# Levels <= 10% open a larger window with a flashing CRITICAL title.
+#
+# Configuration (environment overrides):
+#   BATTERY_THRESHOLDS  space-separated levels   (default: "80 60 40 20 10 5")
+#   BATTERY_PATH        sysfs battery dir        (default: first /sys/.../BAT*)
+#
+# Homepage: https://github.com/ArbmanX/battery-popup
+set -euo pipefail
+
+SELF="$(readlink -f "$0")"
+export DISPLAY="${DISPLAY:-:0}"
+export XAUTHORITY="${XAUTHORITY:-$HOME/.Xauthority}"
+
+# --- popup display mode -----------------------------------------------------
+# Invoked inside the spawned xterm as: --show CUR LEVEL DIR STATUS
+# Renders the card, flashes the title when critical, and counts down to close.
+if [[ "${1:-}" == "--show" ]]; then
+    cur="${2:-?}"; level="${3:-?}"; dir="${4:-?}"; status="${5:-Unknown}"
+
+    e=$'\e'; R="${e}[0m"; B="${e}[1m"; D="${e}[2m"
+    # Severity color: red <=10, amber <=20, else green.
+    if   (( level <= 10 )); then C="${e}[38;5;203m"; BG="${e}[48;5;203m"; word="CRITICAL"
+    elif (( level <= 20 )); then C="${e}[38;5;215m"; BG="${e}[48;5;215m"; word="LOW BATTERY"
+    else                        C="${e}[38;5;114m"; BG="${e}[48;5;114m"; word="BATTERY"
+    fi
+    BLACK="${e}[38;5;232m"
+
+    # Gauge: 24 cells, filled proportional to current charge.
+    cells=24; filled=$(( (cur * cells + 50) / 100 ))
+    (( filled > cells )) && filled=cells; (( filled < 0 )) && filled=0
+    bar=""
+    for ((i=0;i<cells;i++)); do
+        if (( i < filled )); then bar+="${C}█${R}"; else bar+="${D}░${R}"; fi
+    done
+
+    p="    "
+    title_on="${p}${BG}${BLACK}${B}  ${word}  ${R}"   # highlighted chip
+    title_off="${p}${D}${C}  ${word}  ${R}"           # dimmed (flash off-state)
+
+    printf '\n'
+    printf '%s\n'                       "$title_on"
+    printf '\n'
+    printf '%s%sBattery now %s%%%s\n'   "$p" "$B$C" "$cur" "$R"
+    printf '\n'
+    printf '%s%s  %s%%%s\n'             "$p$bar" "$B$C" "$cur" "$R"
+    printf '\n'
+    printf '%s%sCrossed the %s%s%%%s%s threshold while %s%s%s\n' \
+        "$p" "$D" "$R$B$C" "$level" "$R" "$D" "$B" "$dir" "$R"
+    printf '%s%sPower status:%s %s\n'   "$p" "$D" "$R" "$status"
+    printf '\n'
+    printf '%s%sClosing in 30s — or press Enter…%s' "$p" "$D" "$R"
+
+    # Live countdown, ticking every 0.5s. Critical (<=10%) also flashes the
+    # title, which sits 9 lines above the prompt where the cursor rests.
+    secs=30; ticks=$(( secs * 2 )); on=1
+    flash=0; (( level <= 10 )) && flash=1
+    for ((k=0; k<ticks; k++)); do
+        read -r -t 0.5 _ && break
+        if (( flash )); then
+            on=$(( 1 - on ))
+            printf '\e[9A\r'
+            if (( on )); then printf '%s\e[K' "$title_on"; else printf '%s\e[K' "$title_off"; fi
+            printf '\e[9B\r'
+        fi
+        rem=$(( (ticks - k) / 2 ))
+        printf '\r%s%sClosing in %2ds — or press Enter…%s\e[K' "$p" "$D" "$rem" "$R"
+    done
+    exit 0
+fi
+
+# --- polling mode -----------------------------------------------------------
+THRESHOLDS=(${BATTERY_THRESHOLDS:-80 60 40 20 10 5})
+
+BAT="${BATTERY_PATH:-}"
+if [[ -z "$BAT" ]]; then
+    for d in /sys/class/power_supply/BAT*; do [[ -e "$d" ]] && { BAT="$d"; break; }; done
+fi
+if [[ -z "$BAT" || ! -r "$BAT/capacity" ]]; then
+    echo "battery-popup: no battery found; set BATTERY_PATH=/sys/class/power_supply/BATx" >&2
+    exit 0
+fi
+
+STATE="${XDG_RUNTIME_DIR:-/tmp}/battery-popup.last"
+
+cur="$(cat "$BAT/capacity")"
+status="$(cat "$BAT/status" 2>/dev/null || echo Unknown)"
+
+# First run (or cleared state): record and exit without alerting.
+prev="$cur"
+[[ -f "$STATE" ]] && prev="$(cat "$STATE")"
+echo "$cur" > "$STATE"
+
+# Nothing changed -> nothing to check.
+[[ "$prev" == "$cur" ]] && exit 0
+
+for t in "${THRESHOLDS[@]}"; do
+    dir=""
+    if   (( prev > t && cur <= t )); then dir="discharging"
+    elif (( prev < t && cur >= t )); then dir="charging"
+    fi
+    [[ -z "$dir" ]] && continue
+
+    # Critical thresholds get a bigger, harder-to-miss window.
+    if (( t <= 10 )); then geo="64x18"; fs=20; else geo="50x13"; fs=14; fi
+
+    # Launch the popup in its own transient scope so it survives this
+    # one-shot service exiting. Returns immediately.
+    systemd-run --user --quiet --collect \
+        --setenv=DISPLAY="$DISPLAY" \
+        --setenv=XAUTHORITY="$XAUTHORITY" \
+        -- xterm -T "Battery ${t}%" \
+                 -geometry "$geo" -b 22 +sb \
+                 -fa 'Monospace' -fs "$fs" \
+                 -bg '#1a1b26' -fg '#c0caf5' \
+                 -e "$SELF" --show "$cur" "$t" "$dir" "$status" || true
+done

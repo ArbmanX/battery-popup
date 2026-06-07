@@ -1,0 +1,6 @@
+[Unit]
+Description=Battery threshold popup check
+
+[Service]
+Type=oneshot
+ExecStart=@BINDIR@/battery-popup
